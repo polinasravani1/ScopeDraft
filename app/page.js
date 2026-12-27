@@ -59,6 +59,7 @@ function NewProposal({ onDone }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [slow, setSlow] = useState(false);
+  const [detail, setDetail] = useState("");
 
   // After 15 seconds, tell the user we are still trying.
   useEffect(() => {
@@ -75,6 +76,7 @@ function NewProposal({ onDone }) {
   async function submit(e) {
     e.preventDefault();
     setError("");
+    setDetail("");
     setLoading(true);
     try {
       const res = await fetch("/api/draft", {
@@ -84,6 +86,7 @@ function NewProposal({ onDone }) {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.proposal) {
+        setDetail(data.detail || (data.error ? "" : `server reply ${res.status}`));
         throw new Error(data.error || "We could not draft the proposal right now. Please try again.");
       }
       onDone(data.proposal);
@@ -157,6 +160,7 @@ function NewProposal({ onDone }) {
       {error && (
         <div className="error" role="alert">
           {error}
+          {detail && <div className="error-detail">Details: {detail}</div>}
         </div>
       )}
 

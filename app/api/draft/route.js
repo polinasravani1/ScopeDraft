@@ -66,8 +66,30 @@ const SCHEMA = {
   required: ["checkBeforeSending", "sections"],
 };
 
-function fail(message, status) {
-  return Response.json({ error: message }, { status });
+function fail(message, status, detail) {
+  return Response.json(detail ? { error: message, detail } : { error: message }, { status });
+}
+
+// A short code for why one try failed, safe to show on screen.
+function reasonCode(err) {
+  if (err?.timedOut) return "too slow";
+  if (err?.status === 429) {
+    const msg = err?.message || "";
+    if (/per\s*day|PerDay/i.test(msg)) return "429 daily limit";
+    if (/per\s*minute|PerMinute/i.test(msg)) return "429 per-minute limit";
+    return "429";
+  }
+  return err?.status ? String(err.status) : "no connection";
+}
+
+// e.g. "3.8-flash: 503 x5 · 3.6-flash: 429 daily limit x5"
+function summarize(tries) {
+  const counts = new Map();
+  for (const t of tries) {
+    const key = `${t.model.replace(/^gemini-/, "")}: ${reasonCode(t.err)}`;
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  return [...counts].map(([k, n]) => (n > 1 ? `${k} x${n}` : k)).join(" · ");
 }
 
 function clean(value, max) {
@@ -175,11 +197,13 @@ ${input.notes}
         break;
       } catch (err) {
         lastError = err;
-        errors.push(err);
+        errors.push({ model, err });
         console.error("Gemini error", `try ${attempt + 1}`, model, describe(err));
         if (isKeyError(err)) break; // other models will fail the same way
         // The model rejected the request or does not exist: do not ask it again.
         if (err?.status === 400 || err?.status === 404) refused.add(model);
+        // Its free daily limit is used up: retrying today will not help.
+        if (reasonCode(err) === "429 daily limit") refused.add(model);
       }
     }
 
@@ -194,16 +218,26 @@ ${input.notes}
 
   if (!data) {
     const status = lastError?.status;
+    const detail = summarize(errors);
+    console.error("Gemini gave up after", errors.length, "tries:", detail);
     if (isKeyError(lastError)) {
-      return fail("The AI service rejected the API key. Check GEMINI_API_KEY in the server settings.", 500);
+      return fail("The AI service rejected the API key. Check GEMINI_API_KEY in the server settings.", 500, detail);
     }
-    if (errors.length > 0 && errors.every((e) => e?.status === 429)) {
-      return fail("The free AI limit was reached for now. Please wait a minute and try again.", 503);
+    const dailyHit = errors.some((t) => reasonCode(t.err) === "429 daily limit");
+    if (dailyHit && refused.size === MODELS.length) {
+      return fail(
+        "The free daily AI limit is used up. It resets once a day (around 1:30 pm India time). Turning on billing for the Gemini key removes this limit.",
+        503,
+        detail
+      );
+    }
+    if (errors.length > 0 && errors.every((t) => t.err?.status === 429)) {
+      return fail("The free AI limit was reached for now. Please wait a minute and try again.", 503, detail);
     }
     if ([429, 500, 503].includes(status) || lastError?.timedOut) {
-      return fail("The AI service is very busy right now. Please wait a minute and try again.", 503);
+      return fail("The AI service is very busy right now. Please wait a minute and try again.", 503, detail);
     }
-    return fail("We could not draft the proposal right now. Please try again in a moment.", 502);
+    return fail("We could not draft the proposal right now. Please try again in a moment.", 502, detail);
   }
 
   const sections = SECTIONS.map((s) => ({
