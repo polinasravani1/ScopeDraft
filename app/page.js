@@ -155,7 +155,7 @@ function NewProposal({ onDone }) {
       {loading && (
         <div className="loading" role="status">
           <span className="spinner" aria-hidden="true" />
-          Writing your proposal. This usually takes 10 to 30 seconds.
+          Writing your proposal. This usually takes 10 to 40 seconds.
         </div>
       )}
     </form>

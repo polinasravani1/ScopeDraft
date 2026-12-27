@@ -22,7 +22,7 @@ Turn rough call notes into a client proposal. For independent consultants. No lo
 3. Under Environment Variables add `GEMINI_API_KEY` with your key.
 4. Press Deploy.
 
-Optional: set `GEMINI_MODEL` to use a different model (default `gemini-3.8-flash`).
+If a model is busy or slow, the app tries the next one: `gemini-3.8-flash`, then `gemini-3.6-flash`, then `gemini-3.5-flash-lite`, and always answers within 60 seconds. Optional: set `GEMINI_MODEL` to try a different model first.
 
 ## Where things are
 

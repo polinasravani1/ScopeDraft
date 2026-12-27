@@ -5,9 +5,23 @@ import { SECTIONS, SERVICE_TYPES, cleanDashes } from "../../../lib/sections";
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-// A current Flash model on the Gemini API free tier. Can be overridden
-// with GEMINI_MODEL in Vercel if Google renames or retires it.
-const MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+// Free-tier Gemini models, tried in order. If one is busy, slow or
+// unavailable, the next one is tried. GEMINI_MODEL, if set, goes first.
+const MODELS = [
+  ...new Set([
+    process.env.GEMINI_MODEL,
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+  ].filter(Boolean)),
+];
+
+// Vercel stops the function at maxDuration (60s). Finish before that,
+// so the user always gets a clear message instead of a timeout.
+const TOTAL_BUDGET_MS = 52_000;
+const FIRST_TRY_MS = 26_000;
+const NEXT_TRY_MS = 14_000;
+const MIN_TRY_MS = 8_000;
 
 const LIMITS = { firm: 120, client: 120, notes: 8000, fee: 120, duration: 120 };
 
@@ -49,6 +63,46 @@ function clean(value, max) {
   return String(value ?? "").trim().slice(0, max);
 }
 
+// One call to one model, cancelled if it takes longer than limitMs.
+// Resolves with the parsed JSON, or throws.
+async function askModel(ai, model, prompt, limitMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), limitMs);
+  try {
+    const result = await ai.models.generateContent({
+      model,
+      contents: prompt,
+      config: {
+        abortSignal: controller.signal,
+        systemInstruction: SYSTEM,
+        responseMimeType: "application/json",
+        responseJsonSchema: SCHEMA,
+        temperature: 0.3,
+        maxOutputTokens: 8192,
+        // Flash-Lite models think very little by default; only set a level on Flash.
+        ...(model.includes("lite") ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
+      },
+    });
+    const data = JSON.parse(result.text || "");
+    if (!data || typeof data.sections !== "object") throw new Error("Answer had no sections");
+    return data;
+  } catch (err) {
+    if (controller.signal.aborted) {
+      const timeout = new Error(`No answer within ${Math.round(limitMs / 1000)}s`);
+      timeout.timedOut = true;
+      throw timeout;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function describe(err) {
+  const text = [err?.status, err?.message].filter(Boolean).join(" ");
+  return text.slice(0, 300);
+}
+
 export async function POST(request) {
   if (!process.env.GEMINI_API_KEY) {
     return fail("The AI service is not set up yet. Add GEMINI_API_KEY to the server settings.", 500);
@@ -87,47 +141,59 @@ Call notes:
 ${input.notes}
 """`;
 
-  try {
-    const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-    const result = await ai.models.generateContent({
-      model: MODEL,
-      contents: prompt,
-      config: {
-        systemInstruction: SYSTEM,
-        responseMimeType: "application/json",
-        responseJsonSchema: SCHEMA,
-        temperature: 0.3,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
-    });
+  const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  const started = Date.now();
+  let data = null;
+  let lastError = null;
 
-    const data = JSON.parse(result.text || "{}");
-    const sections = SECTIONS.map((s) => ({
-      key: s.key,
-      title: s.title,
-      body: cleanDashes(data.sections?.[s.key]).trim() || "To be confirmed",
-    }));
-    const checklist = [...new Set((data.checkBeforeSending || []).map((c) => cleanDashes(c).trim()))].filter(Boolean);
+  for (let i = 0; i < MODELS.length; i++) {
+    const model = MODELS[i];
+    const remaining = TOTAL_BUDGET_MS - (Date.now() - started);
+    if (remaining < MIN_TRY_MS) break;
+    // Each try but the last is capped, so the next model still gets a turn.
+    const isLast = i === MODELS.length - 1;
+    const cap = i === 0 ? FIRST_TRY_MS : NEXT_TRY_MS;
+    const limit = isLast ? remaining : Math.min(cap, remaining - MIN_TRY_MS);
 
-    return Response.json({
-      proposal: {
-        firm: input.firm,
-        client: input.client,
-        serviceType: input.serviceType,
-        date: new Date().toISOString(),
-        checklist,
-        sections,
-      },
-    });
-  } catch (err) {
-    const status = err?.status || err?.code;
-    console.error("Gemini error", status, err?.message);
-    if (status === 429) {
-      return fail("The AI service is busy or the free limit was reached. Please wait a minute and try again.", 503);
+    try {
+      data = await askModel(ai, model, prompt, limit);
+      break;
+    } catch (err) {
+      lastError = err;
+      console.error("Gemini error", model, describe(err));
+      if (err?.status === 401 || err?.status === 403) break; // key problem: other models will fail too
     }
-    if (err instanceof SyntaxError) {
-      return fail("The AI gave an answer we could not read. Please try again.", 502);
+  }
+
+  if (!data) {
+    const status = lastError?.status;
+    if (status === 401 || status === 403 || (status === 400 && /api key/i.test(lastError?.message))) {
+      return fail("The AI service rejected the API key. Check GEMINI_API_KEY in the server settings.", 500);
+    }
+    if (status === 429) {
+      return fail("The free AI limit was reached for now. Please wait a minute and try again.", 503);
+    }
+    if (status === 503 || status === 500 || lastError?.timedOut) {
+      return fail("The AI service is very busy right now. Please wait a minute and try again.", 503);
     }
     return fail("We could not draft the proposal right now. Please try again in a moment.", 502);
   }
+
+  const sections = SECTIONS.map((s) => ({
+    key: s.key,
+    title: s.title,
+    body: cleanDashes(data.sections?.[s.key]).trim() || "To be confirmed",
+  }));
+  const checklist = [...new Set((data.checkBeforeSending || []).map((c) => cleanDashes(c).trim()))].filter(Boolean);
+
+  return Response.json({
+    proposal: {
+      firm: input.firm,
+      client: input.client,
+      serviceType: input.serviceType,
+      date: new Date().toISOString(),
+      checklist,
+      sections,
+    },
+  });
 }
