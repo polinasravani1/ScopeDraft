@@ -22,6 +22,17 @@ const TOTAL_BUDGET_MS = 52_000;
 const FIRST_TRY_MS = 26_000;
 const NEXT_TRY_MS = 14_000;
 const MIN_TRY_MS = 8_000;
+// Pauses between rounds of tries, and the most rounds to run. This keeps
+// the number of calls low, so the free per-minute limit is not used up.
+const ROUND_PAUSES_MS = [3_000, 6_000, 10_000, 12_000];
+const MAX_ROUNDS = 5;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function isKeyError(err) {
+  const s = err?.status;
+  return s === 401 || s === 403 || (s === 400 && /api key/i.test(err?.message || ""));
+}
 
 const LIMITS = { firm: 120, client: 120, notes: 8000, fee: 120, duration: 120 };
 
@@ -145,35 +156,51 @@ ${input.notes}
   const started = Date.now();
   let data = null;
   let lastError = null;
+  const errors = [];
+  const refused = new Set();
 
-  for (let i = 0; i < MODELS.length; i++) {
-    const model = MODELS[i];
+  // Go through the models in rounds until one answers or time runs out.
+  // Busy replies (503) come back fast, so later rounds often succeed.
+  // Each try is capped, so a stalled model does not use up all the time.
+  for (let attempt = 0; ; attempt++) {
     const remaining = TOTAL_BUDGET_MS - (Date.now() - started);
     if (remaining < MIN_TRY_MS) break;
-    // Each try but the last is capped, so the next model still gets a turn.
-    const isLast = i === MODELS.length - 1;
-    const cap = i === 0 ? FIRST_TRY_MS : NEXT_TRY_MS;
-    const limit = isLast ? remaining : Math.min(cap, remaining - MIN_TRY_MS);
+    if (refused.size === MODELS.length) break;
+    const model = MODELS[attempt % MODELS.length];
+    const limit = Math.min(attempt === 0 ? FIRST_TRY_MS : NEXT_TRY_MS, remaining);
 
-    try {
-      data = await askModel(ai, model, prompt, limit);
-      break;
-    } catch (err) {
-      lastError = err;
-      console.error("Gemini error", model, describe(err));
-      if (err?.status === 401 || err?.status === 403) break; // key problem: other models will fail too
+    if (!refused.has(model)) {
+      try {
+        data = await askModel(ai, model, prompt, limit);
+        break;
+      } catch (err) {
+        lastError = err;
+        errors.push(err);
+        console.error("Gemini error", `try ${attempt + 1}`, model, describe(err));
+        if (isKeyError(err)) break; // other models will fail the same way
+        // The model rejected the request or does not exist: do not ask it again.
+        if (err?.status === 400 || err?.status === 404) refused.add(model);
+      }
+    }
+
+    // After a full round of failures, pause before the next round.
+    if ((attempt + 1) % MODELS.length === 0) {
+      const round = (attempt + 1) / MODELS.length;
+      const left = TOTAL_BUDGET_MS - (Date.now() - started) - MIN_TRY_MS;
+      if (left <= 0 || round >= MAX_ROUNDS) break;
+      await sleep(Math.min(ROUND_PAUSES_MS[round - 1] ?? 10_000, left));
     }
   }
 
   if (!data) {
     const status = lastError?.status;
-    if (status === 401 || status === 403 || (status === 400 && /api key/i.test(lastError?.message))) {
+    if (isKeyError(lastError)) {
       return fail("The AI service rejected the API key. Check GEMINI_API_KEY in the server settings.", 500);
     }
-    if (status === 429) {
+    if (errors.length > 0 && errors.every((e) => e?.status === 429)) {
       return fail("The free AI limit was reached for now. Please wait a minute and try again.", 503);
     }
-    if (status === 503 || status === 500 || lastError?.timedOut) {
+    if ([429, 500, 503].includes(status) || lastError?.timedOut) {
       return fail("The AI service is very busy right now. Please wait a minute and try again.", 503);
     }
     return fail("We could not draft the proposal right now. Please try again in a moment.", 502);

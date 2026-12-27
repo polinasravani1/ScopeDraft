@@ -58,6 +58,17 @@ function NewProposal({ onDone }) {
   const [form, setForm] = useState(EMPTY);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [slow, setSlow] = useState(false);
+
+  // After 15 seconds, tell the user we are still trying.
+  useEffect(() => {
+    if (!loading) {
+      setSlow(false);
+      return;
+    }
+    const t = setTimeout(() => setSlow(true), 15_000);
+    return () => clearTimeout(t);
+  }, [loading]);
 
   const set = (key) => (e) => setForm({ ...form, [key]: e.target.value });
 
@@ -155,7 +166,9 @@ function NewProposal({ onDone }) {
       {loading && (
         <div className="loading" role="status">
           <span className="spinner" aria-hidden="true" />
-          Writing your proposal. This usually takes 10 to 40 seconds.
+          {slow
+            ? "The AI service is busy, so this is taking longer. Still trying, please keep this page open (up to a minute)."
+            : "Writing your proposal. This usually takes 10 to 40 seconds."}
         </div>
       )}
     </form>
