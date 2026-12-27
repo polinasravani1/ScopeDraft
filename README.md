@@ -1,0 +1,2 @@
+# ScopeDraft
+Proposal Generator
